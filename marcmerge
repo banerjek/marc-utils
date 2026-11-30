@@ -246,6 +246,7 @@ function extract_tags() {
 				if (length(tag260b) > 3 && match(tag260b, /[a-z]/)) { qScore += 5 }
 
 				tag260b = substr(tag260b, 1, 5)
+				publisher = tag260b
 	
 				if (gooddate == 0) {
 					tag260c = extract_subfield("c")
@@ -265,12 +266,11 @@ function extract_tags() {
 	
 				tag264b = extract_subfield("b")
 	
-				publisher = tag264b
-	
 				gsub(/[[:punct:][:space:]]/, "", tag264b)
 				if (length(tag264b) > 3 && match(tag264b, /[a-z]/)) { qScore += 5 }
 
 				tag264b = substr(tag264b, 1, 5)
+				publisher = tag264b
 	
 				if (gooddate != 1 ) {
 					tag264c = extract_subfield("c")
@@ -391,7 +391,7 @@ holdings_type=substr(leader, 8, 1)
 delete arr245
 
 mergeId=tag001=tag009=tag907a=tag999i=""
-tag008=tag245=tag245a=tag245b=tag245p=tag250=tag260=tag264=tag264b=tag264c=date260=date264=highencoding=""
+tag008=tag245=tag245a=tag245b=tag245p=tag250=tag260=tag264=tag264b=tag264c=date260=date264=highencoding=publisher=""
 
 tag250="1_"
 tagme=pubdate=tag300=tag086="_"
@@ -416,7 +416,7 @@ if (directory_check == 0) {
 	if (index(record_content, SFS"0")){ qScore += 10 }
 	if (gooddate == 1){ qScore += 5 }
 
-	mergeId = tag245""tagme""tag264b""pubdate""tag250""tag300""tag086""format
+	mergeId = tag245""tagme""publisher""pubdate""tag250""tag300""tag086""format
 
 	if (tag009 != "") { mergeId = tag009 }
 	if (qScore < 1) { qScore = 1 }
