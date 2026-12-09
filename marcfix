@@ -65,9 +65,6 @@ function check_fields() {
 	## Look for null identifiers
 	if ($0 ~ BAD_SUBFIELD_REGEX1){ badsubfields = 1 }
 
-	## Look for invalid subfields
-	if ($0 ~ BAD_SUBFIELD_REGEX2){ badsubfields = 1 }
-
 	## Look for wrong number of indicators
 	if ($0 ~ BAD_INDICATOR_REGEX){ badindicators = 1 }
 
@@ -273,13 +270,12 @@ process_file() {
 	chmod 700 tmp_checkmarc
 
 	[[ ${nomsg} == "no" ]] && echo "Processing ${marcfile}"	&& echo "Detecting and removing nulls and converting carriage returns, newlines, and tabs to spaces"
-	$reader "${marcfile}" | tr -d '\000' | tr '\b\n\r\t' ' ' | perl -C0 -0x1d -pe 's/\x1f([A-Z])/\x1f\L$1/g' > "${marcfile}.tmp"
+	$reader "${marcfile}" | tr -d '\000' | tr '\b\n\r\t' ' ' | perl -C0 -0x1d -pe 's/\x1f([A-Z])/\x1f\L$1/g; s/\x1f[^a-z0-9]/  /g' > "${marcfile}.tmp"
 
 	# null identifiers
 	bad_subfield_regex1=$'\x1f'[0az]$'\x1e'
-	bad_subfield_regex2=$'\x1f'[^0-9a-z]
 
-	awk -v RS=$'\x1d' -v ORS=$'\x1d' -v FS=$'\x1e' -v SFS=$'\x1f' -v ESC=$'\x1b' -v FILEROOT="${fileroot}" -v BAD_SUBFIELD_REGEX1=${bad_subfield_regex1} -v BAD_SUBFIELD_REGEX2=${bad_subfield_regex2} -v LOGFILE=${logfile} -v NOMSG=${nomsg} -b -f tmp_checkmarc "${marcfile}.tmp"
+	awk -v RS=$'\x1d' -v ORS=$'\x1d' -v FS=$'\x1e' -v SFS=$'\x1f' -v ESC=$'\x1b' -v FILEROOT="${fileroot}" -v BAD_SUBFIELD_REGEX1=${bad_subfield_regex1} -v LOGFILE=${logfile} -v NOMSG=${nomsg} -b -f tmp_checkmarc "${marcfile}.tmp"
 	sleep 1
 
 	logmsg=$(ls bad_*"${fileroot}" 2> /dev/null) && log_msg
