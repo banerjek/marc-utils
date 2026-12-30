@@ -1,58 +1,47 @@
 #!/usr/bin/bash
+# marcsplit: split a file of MARC records (terminated by 0x1D) into smaller files.
+# Usage: marcsplit [-f num_files] filename [num_records]
+
+usage() {
+    echo "Usage: marcsplit [-f num_files] filename [num_records]" >&2
+    exit 1
+}
 
 numfiles=""
 num_per_file=10000
 
 while getopts ":f:" opt; do
     case "$opt" in
-        f)
-            numfiles="$OPTARG"
-            ;;
-        *)
-            echo "Usage: marcsplit [-f num_files] filename [num_records]"
-            exit 1
-            ;;
+        f) numfiles="$OPTARG" ;;
+        *) usage ;;
     esac
 done
-
 shift $((OPTIND - 1))
 
 infile="${1}"
-[[ -z "${infile} ]] && {
-    echo "Usage: marcsplit [-f num_files] filename [num_records]"
-    exit 1
-}
+[[ -z "${infile}" ]] && usage
+[[ -r "${infile}" ]] || { echo "Cannot read file: ${infile}" >&2; exit 1; }
 
 if [[ -n $numfiles ]]; then
-    numrecs=$(awk -v RS=$'\x1d' 'END{print NR}' "$infile")
-    num_per_file=$(( numrecs / numfiles + 1 ))
+    [[ $numfiles =~ ^[1-9][0-9]*$ ]] || usage
+    # Count records by counting record terminators (fast, no awk)
+    numrecs=$(tr -cd '\035' < "$infile" | wc -c)
+    (( numrecs > 0 )) || { echo "No MARC records found in ${infile}" >&2; exit 1; }
+    num_per_file=$(( (numrecs + numfiles - 1) / numfiles ))   # ceiling division
 else
-    [[ -n $2 ]] && num_per_file=$2
+    if [[ -n $2 ]]; then
+        [[ $2 =~ ^[1-9][0-9]*$ ]] || usage
+        num_per_file=$2
+    fi
 fi
 
-read -r -d '' awkscript << "ENDOFAWK"
-#!/usr/bin/awk -f 
+# -t: treat 0x1D (MARC record terminator) as the "line" separator
+# -l: records per output file
+# Output names: m_split-00001.mrc, m_split-00002.mrc, ...
+split -t $'\x1d' -l "$num_per_file" \
+      --numeric-suffixes=1 -a 5 --additional-suffix=.mrc \
+      "$infile" m_split-
 
-BEGIN { filecounter = 1 } 
-{
-if (NR % NUMRECS == 0) {filecounter = filecounter + 1}
-outfile = sprintf("m_split-%05d.mrc", filecounter)
-
-
-print $0 > outfile
-if (NR % 10000 == 0){ printf "Records procesessed: "NR"\r"}
-
-}
-
-ENDOFAWK
-
-echo -e "${awkscript}" > tmp_awk_marcsplit
-chmod 700 tmp_awk_marcsplit
-
-awk -v RS=$'\x1d' -v ORS=$'\x1d' -v FS=$'\x1e' -v NUMRECS=$num_per_file -b -f tmp_awk_marcsplit "${infile}"
-echo
-numfiles=$(ls m_split* |wc -l)
+numfiles=$(ls m_split-*.mrc | wc -l)
 echo "All records are processed into the following $numfiles files"
-ls m_split*
-echo
-rm tmp_awk_marcsplit
+ls m_split-*.mrc
