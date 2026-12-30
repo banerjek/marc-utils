@@ -1,46 +1,60 @@
 #!/usr/bin/bash
 # marcsplit: split a file of MARC records (terminated by 0x1D) into smaller files.
-# Usage: marcsplit [-f num_files] filename [num_records]
+# Usage: marcsplit [-f num_files | -l num_records] filename [num_records]
 
 usage() {
-    echo "Usage: marcsplit [-f num_files] filename [num_records]" >&2
+    echo "Usage: marcsplit [-f num_files | -l num_records] filename [num_records]" >&2
     exit 1
 }
 
 numfiles=""
 num_per_file=10000
+l_set=""
 
-while getopts ":f:" opt; do
+while getopts ":f:l:" opt; do
     case "$opt" in
         f) numfiles="$OPTARG" ;;
+        l) [[ $OPTARG =~ ^[1-9][0-9]*$ ]] || usage
+           num_per_file="$OPTARG"; l_set=1 ;;
         *) usage ;;
     esac
 done
 shift $((OPTIND - 1))
 
+[[ -n $numfiles && -n $l_set ]] && { echo "Options -f and -l cannot be combined" >&2; usage; }
+
 infile="${1}"
 [[ -z "${infile}" ]] && usage
 [[ -r "${infile}" ]] || { echo "Cannot read file: ${infile}" >&2; exit 1; }
 
+use_pv=0
+[[ -t 2 ]] && command -v pv >/dev/null 2>&1 && use_pv=1
+
 if [[ -n $numfiles ]]; then
     [[ $numfiles =~ ^[1-9][0-9]*$ ]] || usage
-    # Count records by counting record terminators (fast, no awk)
-    numrecs=$(tr -cd '\035' < "$infile" | wc -c)
-    (( numrecs > 0 )) || { echo "No MARC records found in ${infile}" >&2; exit 1; }
-    num_per_file=$(( (numrecs + numfiles - 1) / numfiles ))   # ceiling division
+    # Split into N files of roughly equal size, breaking only at record
+    # boundaries. No counting pass needed; record counts per file are approximate.
+    split_opts=(-t $'\x1d' -n "l/$numfiles")
 else
-    if [[ -n $2 ]]; then
+    if [[ -n $2 && -z $l_set ]]; then
         [[ $2 =~ ^[1-9][0-9]*$ ]] || usage
         num_per_file=$2
     fi
+    # -l: exact number of records per output file
+    split_opts=(-t $'\x1d' -l "$num_per_file")
 fi
 
 # -t: treat 0x1D (MARC record terminator) as the "line" separator
-# -l: records per output file
 # Output names: m_split-00001.mrc, m_split-00002.mrc, ...
-split -t $'\x1d' -l "$num_per_file" \
-      --numeric-suffixes=1 -a 5 --additional-suffix=.mrc \
-      "$infile" m_split-
+split_opts+=(--numeric-suffixes=1 -a 5 --additional-suffix=.mrc)
+
+# -n needs a seekable file, so progress via pv is only used with -l/positional mode
+if (( use_pv )) && [[ -z $numfiles ]]; then
+    pv -N "splitting" "$infile" | split "${split_opts[@]}" - m_split-
+else
+    [[ -t 2 ]] && echo "Splitting ${infile}..." >&2
+    split "${split_opts[@]}" "$infile" m_split-
+fi
 
 numfiles=$(ls m_split-*.mrc | wc -l)
 echo "All records are processed into the following $numfiles files"
