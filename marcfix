@@ -1,371 +1,663 @@
+#!/bin/bash
+#
+# marcfix - detect and repair MARC integrity errors so records load into FOLIO
+#
+# Usage: marcfix [-n] [-p logpath] [-i identifier] [-f tag -t tag]... file(s)|directory
+#
+#   -n          no screen messages; summary goes to ${logpath}/marcfix_<file>.log
+#   -p path     directory for the .log and .error files (default ./)
+#   -i id       field holding the record identifier used in the .error file:
+#               a 3 digit tag (001) or tag + subfield (035a). Default 001
+#   -f tag      tag to map from (3 characters, e.g. LKR)
+#   -t tag      tag to map to   (3 characters, e.g. 998)
+#               -f/-t may be repeated; they are paired in the order given
+#               (-f LKR -t 998 -f CAT -t 999)
+#
+# Output, per input file (fileroot = file name without extension):
+#   <fileroot>_bib_fixed.mrc, <fileroot>_holdings_fixed.mrc,
+#   <fileroot>_authority_fixed.mrc      repaired records
+#   bad_length_<type>_<fileroot>        rejected: leader length wrong and the
+#                                       record can't be rebuilt from its
+#                                       directory/field terminators
+#   bad_directory_<type>_<fileroot>     rejected: directory unusable
+#   bad_escape_<type>_<fileroot>        rejected: MARC-8 escape sequences
+#   bad_missing245_bib_<fileroot>       rejected: bib record without 245
+#   ${logpath}/marcfix_<fileroot>.error identifier<TAB>problem, one line per
+#                                       correction or rejection
+#
+# Requires GNU awk (run with -b so lengths are counted in bytes).
+
+# Fields that must contain a non-empty $a. A field on this list without one
+# is removed (245 first has a $a supplied when possible).
+mandatory_tags="010 019 020 022 024 028 074 100 110 111 130 245 600 610 611 650 651 700 710 711"
+# Fields from the list above that are also valid with a non-empty $z and no $a
+# (cancelled/invalid LCCN, ISBN, ISSN, other standard number)
+z_allowed_tags="010 020 022 024"
+
 nomsg="no"
 reader="pv"
 logpath="./"
+identifier="001"
+from_tags=()
+to_tags=()
 
-while getopts "np:" opt; do
-  case $opt in
-    n)
-      nomsg="yes"
+usage() {
+	echo "Usage: $0 [-n] [-p logpath] [-i identifier] [-f fromtag -t totag]... file(s)|directory" >&2
+	exit 1
+}
+
+while getopts "np:i:f:t:" opt; do
+	case $opt in
+		n)
+			nomsg="yes"
 			reader="cat"
-      ;;
-    p)
-      logpath="$OPTARG"
-      ;;
-    \?)
-      echo "Error: Invalid option -$OPTARG" >&2
-      echo "Usage: $0 [-np]" >&2
-      exit 1
-      ;;
-  esac
+			;;
+		p)
+			logpath="$OPTARG"
+			;;
+		i)
+			identifier="${OPTARG,,}"
+			;;
+		f)
+			from_tags+=("$OPTARG")
+			;;
+		t)
+			to_tags+=("$OPTARG")
+			;;
+		\?)
+			usage
+			;;
+	esac
 done
 
-logpath="${logpath%/}"
-
 shift $((OPTIND - 1))
-
 filelist=("$@")
 
-rm -f bad_length*
-rm -f bad_directory*
-rm -f bad_missing*
+#### validate options
+
+if [[ ! ${identifier} =~ ^[0-9]{3}[a-z0-9]?$ ]]; then
+	echo "Error: -i must be a 3 digit tag (e.g. 001) or a tag plus subfield code (e.g. 035a)" >&2
+	exit 1
+fi
+
+if (( ${#from_tags[@]} != ${#to_tags[@]} )); then
+	echo "Error: every -f tag needs a matching -t tag" >&2
+	exit 1
+fi
+
+mapping=""
+for ((m = 0; m < ${#from_tags[@]}; m++)); do
+	if [[ ! ${from_tags[m]} =~ ^[0-9A-Za-z]{3}$ || ! ${to_tags[m]} =~ ^[0-9A-Za-z]{3}$ ]]; then
+		echo "Error: -f and -t values must be 3 letters/digits (got '${from_tags[m]}' -> '${to_tags[m]}')" >&2
+		exit 1
+	fi
+	mapping+="${from_tags[m]}:${to_tags[m]} "
+done
 
 infile="${filelist[0]}"
+[[ -z ${infile} ]] && echo "You must supply a directory or file name" >&2 && usage
 
-log_msg() {
-	[[ ${nomsg} == "no" ]] && echo "${logmsg}" || echo "${logmsg}" >> "${logfile}"
-}
+if [[ -f "${infile}" ]]; then processType="file"; fi
+if [[ -d "${infile}" ]]; then processType="directory"; fi
+[[ -z $processType ]] && echo "No files or directory matching the input can be found" >&2 && exit 1
 
-[[ -z ${infile} ]] && logmsg="You must supply a directory or file name" && log_msg
+mkdir -p "${logpath}" || exit 1
+logpath="$(cd "${logpath}" && pwd)"
 
-if [[ -f "${infile}" ]];then processType="file";fi
-if [[ -d ${infile} ]];then processType="directory";fi
+command -v pv > /dev/null 2>&1 || reader="cat"
 
-[[ -z $processType ]] && logmsg="No files or directory matching the input can be found" && log_msg
+if command -v gawk > /dev/null 2>&1; then
+	AWK=(gawk -b)
+elif awk --version 2>&1 | grep -q "GNU Awk"; then
+	AWK=(awk -b)
+else
+	AWK=(awk)    # byte-oriented awks (mawk) in the C locale also work
+fi
+
+awkfile=$(mktemp "${TMPDIR:-/tmp}/marcfix_awk.XXXXXX") || exit 1
+trap 'rm -f "${awkfile}"' EXIT
 
 read -r -d '' awkscript << "ENDOFAWK"
-#!/usr/bin/awk -f 
+BEGIN {
+	RS = "\035"; ORS = "\035"; FS = "\036"
+	FT = "\036"; SF = "\037"; ESC = "\033"; NUL = sprintf("%c", 0)
+	CTRL = "[\b\r\n\t]"
+	CONT_END = "[\200-\277]$"; LEAD_END = "[\300-\377]$"
+	MAXREC = 99999; MAXFIELD = 9999
+	for (i = 0; i < 256; i++) ORD[sprintf("%c", i)] = i
 
-BEGIN { goodrecs=badrecs=deletedrecs=bad001=badleader=baddirectory=bibcount=holdingscount=authoritycount=0
-	subfield_a = SFS"a" 
-	subfield_0 = SFS"0" 
-	subfield_9 = SFS"9"
-	subfield_any = SFS"."
-	ESC = SFS"a"ESC
-	not_subfield = "[^"FS"]"
-	invalid_subfield_a = SFS"a"not_subfield
+	default008["bib"]       = "780615s19uu    xx a                    d"
+	default008["authority"] = "780615|| |||||aa||          |n aaa      "
+	default008["holdings"]  = "7806150p    8   4001uu   0000000"
 
-	mandatory_numbers = " 100 110 111 130 245 600 610 611 650 651 700 710 711"
-	#BAD_INDICATOR_REGEX=FS".?"SFS
-	BAD_INDICATOR_REGEX=FS"(.{0,1}|.{3})"SFS
+	MANDATORY = " " MANDATORY " "
+
+	id_tag = substr(IDENT, 1, 3)
+	id_sub = substr(IDENT, 4, 1)
+
+	nmap = split(MAPPING, mp, " ")
+	for (i = 1; i <= nmap; i++) {
+		split(mp[i], pair, ":")
+		tagmap[pair[1]] = pair[2]
+		maporder[i] = pair[1]
+		mapped[pair[1]] = 0
+	}
+
+	ZALLOWED = " " ZALLOWED " "
+
+	ncat = split("stray length leader dirfixctrl tag ind subcode sub9 nullid f245a suba construct long m008 oversize rej_length rej_dir rej_escape rej_245", catorder, " ")
+	label["stray"]      = "Stray bytes before leader removed"
+	label["length"]     = "Record length recalculated"
+	label["leader"]     ="Leader values corrected"
+	label["dirfix"]     = "Directory rebuilt from field terminators"
+	label["ctrl"]       = "Control characters removed from fields"
+	label["tag"]        = "Nonnumeric tags converted to 000"
+	label["ind"]        = "Indicators corrected"
+	label["subcode"]    = "Subfield codes/delimiters corrected"
+	label["sub9"]       = "Subfield $9 changed to $0"
+	label["nullid"]     = "Empty $0/$a/$z subfields removed"
+	label["f245a"]      = "245 $a supplied"
+	label["suba"]       = "Fields without valid $a removed"
+	label["construct"]  = "Improperly constructed fields removed"
+	label["long"]       = "Fields over 9,999 bytes removed"
+	label["m008"]       = "Missing 008 added"
+	label["oversize"]   = "Oversized records truncated"
+	label["rej_length"] = "Rejected: bad record length"
+	label["rej_dir"]    = "Rejected: bad directory"
+	label["rej_escape"] = "Rejected: escape sequences"
+	label["rej_245"]    = "Rejected: bib record lacking 245"
 }
-function check_fields() {
-	## get rid of bad subfield zeros that break links
-	gsub(subfield_9, subfield_0, $0)	
 
-	## Look for null identifiers
-	if ($0 ~ BAD_SUBFIELD_REGEX1){ badsubfields = 1 }
+#### helpers
 
-	## Look for wrong number of indicators
-	if ($0 ~ BAD_INDICATOR_REGEX){ badindicators = 1 }
+# one line in the .error file: identifier <TAB> message
+function err(cat, msg) {
+	printf "%s\t%s\n", ident, msg > ERRFILE
+	if (!(cat in catseen)) { catseen[cat] = 1; catrec[cat]++ }
+}
 
-	## Look for escape sequences
-	if ($0 ~ ESC){ badescape = 1; goodrec=0 }
+function out(s) {
+	if (NOMSG == "yes") { printf "%s\n", s >> LOGFILE }
+	else                { printf "%s\n", s }
+}
 
-	if (directory ~ /[^0-9A-Z]/){directory_check = 1;good_directory = 0}
+# readable copy of field content for messages ($ for delimiters, max 60 bytes)
+function show(c,   s) {
+	s = c
+	gsub(SF, "$", s)
+	if (length(s) > 60) {
+		s = substr(s, 1, 60)
+		while (s ~ CONT_END) s = substr(s, 1, length(s) - 1)
+		if (s ~ LEAD_END) s = substr(s, 1, length(s) - 1)
+		s = s "..."
+	}
+	return s
+}
 
-	if (directory_check == 0) {
-		for (i=1; i<=directory_length; i=i+12) {
-			field_length = substr(directory, i + 3, 4) + 0
-			starting_pos = substr(directory, i + 7, 5)
-			field_content = substr(record_content, starting_pos + 1, field_length - 1)
+function setld(p, c) { leader = substr(leader, 1, p - 1) c substr(leader, p + 1) }
 
-			field_start_address = baseaddress + starting_pos 
-			field_end_address = field_start_address + length(field_content) + 1
+function rectype_of(c) {
+	if (c ~ /^[acdefngijkmoprt@]$/) return "bib"
+	if (c ~ /^[uvxy]$/) return "holdings"
+	if (c == "z") return "authority"
+	return ""
+}
 
-			tag = substr(directory, i, 3)
-			if (tag == "004") {
-				if (rectype !~ "holdings" ) { $0 = substr($0, 1, 6)"u"substr($0, 8); }
-				rectype="holdings"
-			}
-			if (tag == "008") {found008 = 1}
-			if (tag == "245") {
-				override245=found245=1
-				rectype="bib"
-				### adds subfield a if missing
-				if (index(field_content, subfield_a) == 0 ) {	
-					sub(subfield_any, subfield_a, field_content)
-					$0 = substr($0, 1, field_start_address)""field_content""substr($0, field_end_address)
+function noid() { return "(no " IDENT " - record " recno ")" }
+
+# identifier from the -i field (tag mapping applied)
+function get_id(   i, t, c, n, sp, k) {
+	for (i = 1; i <= nf; i++) {
+		t = ftag[i]
+		if (t in tagmap) t = tagmap[t]
+		if (t != id_tag) continue
+		c = fdata[i]
+		if (t !~ /^00/) {
+			if (id_sub == "") {
+				c = substr(c, 3)
+				gsub(SF ".", " ", c)
+			} else {
+				n = split(c, sp, SF)
+				c = ""
+				for (k = 2; k <= n; k++) {
+					if (tolower(substr(sp[k], 1, 1)) == id_sub) { c = substr(sp[k], 2); break }
 				}
-			}
-			if (index(mandatory_numbers, tag)) {
-				if (field_content !~ invalid_subfield_a) {	
-					badmandatoryfield = 1
-				}
-			}
-			if (tag ~ /[A-Z]/) {
-				if (!tag_seen[tag]) {
-					tag_count[tag]++
-					tag_seen[tag] = 1
-					if (good_tag == 1) { bad_tag++; good_tag = 0 }
-				}					
 			}
 		}
-	} else {
-		good_directory = 0
+		gsub(CTRL, " ", c)
+		while (index(c, NUL)) c = substr(c, 1, index(c, NUL) - 1) substr(c, index(c, NUL) + 1)
+		gsub(/^ +| +$/, "", c)
+		if (c != "") return c
 	}
-	delete tag_seen
+	return noid()
 }
 
-function check_leader() {
-	leader=substr($0,1,24)
-	baseaddress=substr(leader,13, 5) + 0
-	directory=substr($0,25, baseaddress - 25)
-	directory_length=length(directory) 
-	directory_check=(directory_length % 12)
-	record_length = length($0) + 0
-	reported_length = substr($0, 1, 5) - 1
+# split the record into ftag[], fdata[] using the directory
+function parse_record(   ftpos, dir, nent, i, e, data, ok, chunk, np, parts) {
+	good_dir = 1; dirfix = 0; baseaddr_bad = 0; nf = 0
+	ftpos = index(rec, FT)
+	if (ftpos < 25) { good_dir = 0; return }
+	dir = substr(rec, 25, ftpos - 25)
+	if (dir == "" || length(dir) % 12) { good_dir = 0; return }
+	nent = length(dir) / 12
+	for (i = 1; i <= nent; i++) {
+		e = substr(dir, (i - 1) * 12 + 1, 12)
+		if (substr(e, 1, 3) !~ /^[0-9A-Za-z][0-9A-Za-z][0-9A-Za-z]$/ || substr(e, 4) !~ /^[0-9]+$/) { good_dir = 0; return }
+		ftag[i] = substr(e, 1, 3)
+		flen[i] = substr(e, 4, 4) + 0
+		fpos[i] = substr(e, 8, 5) + 0
+	}
+	if (substr(leader, 13, 5) != sprintf("%05d", ftpos)) baseaddr_bad = 1
 
-	record_content=substr($0, baseaddress + 1)
+	# first choice: lengths/offsets in the directory
+	data = substr(rec, ftpos + 1)
+	ok = 1
+	for (i = 1; i <= nent; i++) {
+		chunk = substr(data, fpos[i] + 1, flen[i])
+		if (flen[i] < 1 || length(chunk) != flen[i] || index(chunk, FT) != flen[i]) { ok = 0; break }
+		fdata[i] = substr(chunk, 1, flen[i] - 1)
+	}
+	# fallback: field terminators, as long as there is one field per directory entry
+	if (!ok) {
+		np = split(data, parts, FT)
+		if (np != nent + 1 || parts[np] != "") { good_dir = 0; return }
+		for (i = 1; i <= nent; i++) fdata[i] = parts[i]
+		dirfix = 1
+	}
+	nf = nent
+}
 
-	if (record_length > 99999) {oversized = 1;totaloversized++;print $0 > "tmp_oversized.mrc"}
-	
-	if (reported_length != record_length){good_length = 0}
+function reject(cat, prefix, msg,   r, f) {
+	r = rectype_of(substr(rec, 7, 1))
+	if (r == "") r = "bib"
+	f = prefix "_" r "_" FILEROOT
+	print $0 > f
+	badfile[f]++
+	err(cat, msg)
+	rejected++
+	typecount[r]++
+}
 
-	status_indicator=substr(leader, 6, 1)
-	if (status_indicator !~ /[acdnopsx]/) { $0 = substr($0, 1, 5)"c"substr($0, 7); }
-	if (status_indicator == "d") { deletedrecs++ }
+function fix_leader(   c) {
+	if (baseaddr_bad) err("leader", "Leader base address '" substr(leader, 13, 5) "' incorrect; recalculated")
+	c = substr(leader, 6, 1)
+	if (c !~ /^[acdnopsx]$/) { setld(6, "c"); err("leader", "Leader/05 record status '" c "' invalid; set to 'c'") }
+	if (substr(leader, 6, 1) == "d") deletedrecs++
+	c = substr(leader, 7, 1)
+	rectype = rectype_of(c)
+	if (rectype == "") { setld(7, "a"); rectype = "bib"; err("leader", "Leader/06 record type '" c "' invalid; set to 'a'") }
+	c = substr(leader, 9, 1)
+	if (c != "a" && c != " ") { setld(9, " "); err("leader", "Leader/08 type of control '" c "' invalid; set to blank") }
+	c = substr(leader, 10, 1)
+	if (c != "a" && c != " ") { setld(10, "a"); err("leader", "Leader/09 character coding '" c "' invalid; set to 'a'") }
+	c = substr(leader, 19, 1)
+	if (c !~ /^[ acinu]$/) { setld(19, " "); err("leader", "Leader/18 '" c "' invalid; set to blank") }
+	if (substr(leader, 21, 4) != "4500") { err("leader", "Leader/20-23 '" substr(leader, 21, 4) "' invalid; set to '4500'"); leader = substr(leader, 1, 20) "4500" }
+}
 
-	control_indicator=substr(leader, 9, 1)
-	if (control_indicator != "a" && control_indicator != " ") { $0 = substr($0, 1, 8)" "substr($0, 10) }
+# printable form of one byte for messages
+function showch(ch) {
+	if (ch ~ /^[!-~]$/) return "'" ch "'"
+	return sprintf("x%02X", ORD[ch])
+}
 
-	utf8=substr(leader,10, 1)
-	if (utf8 != "a" && utf8 != " ") { $0 = substr($0, 1, 9)"a"substr($0, 11) }
+# indicator values: [a-z0-9 ] kept, [A-Z] lowercased, anything else blank.
+# Runs on the raw field (before control characters are cleaned up) so a null,
+# tab, etc. in an indicator position becomes a blank indicator in place.
+function fix_ind_values(t, c,   p, k, ch, nc, which) {
+	p = index(c, SF)
+	for (k = 1; k <= 2 && k < p; k++) {
+		ch = substr(c, k, 1)
+		if (ch ~ /^[a-z0-9 ]$/) continue
+		which = (k == 1) ? "first" : "second"
+		if (ch ~ /^[A-Z]$/) {
+			nc = tolower(ch)
+			err("ind", "Field " t ": " which " indicator '" ch "' changed to '" nc "'")
+		} else {
+			nc = " "
+			err("ind", "Field " t ": " which " indicator " showch(ch) " invalid; set to blank")
+		}
+		c = substr(c, 1, k - 1) nc substr(c, k + 1)
+	}
+	return c
+}
 
-	form_indicator=substr(leader, 17, 1)
-	if (form_indicator !~ /[ acinu]/) { $0 = substr($0, 1, 8)" "substr($0, 10) }
-	
-	if (substr($0, 21, 4) != "4500") { $0 = substr($0, 1, 20)"4500"substr($0, 25) }
+# indicators, subfield codes, empty identifiers, $a rules for one data field
+function fix_datafield(i,   t, c, p, lead, n, sp, k, s, code, d, nsub, sc, sd, changed9, hasA, first) {
+	t = ftag[i]
+	c = fdata[i]
 
-	rectype="bib"
-
-	rectype_indicator=substr(leader, 7, 1)
-
-	switch(rectype_indicator) {
-		case /^[acdefngijkmoprt@]$/:
-			rectype = "bib"
-			break
-		case /^[uvxy]$/:
-			rectype="holdings"
-			break
-		case "z":
-			rectype="authority"
-			break
-		default:
-			$0 = substr($0, 1, 6)"a"substr($0, 8);
+	p = index(c, SF)
+	if (p == 0) {
+		err("construct", "Field " t " has no subfield delimiter (improperly constructed); field removed: " show(c))
+		fdel[i] = 1
+		return
+	}
+	if (p == 1) {
+		c = "  " c
+		err("ind", "Field " t ": indicators missing; two blank indicators supplied")
+	} else if (p == 2) {
+		c = substr(c, 1, 1) " " substr(c, 2)
+		err("ind", "Field " t ": only one indicator; blank second indicator supplied")
+	} else if (p == 4) {
+		err("ind", "Field " t ": three indicators; third indicator '" substr(c, 3, 1) "' removed")
+		c = substr(c, 1, 2) substr(c, 4)
 	}
 
+	p = index(c, SF)
+	lead = substr(c, 1, p - 1)
+	n = split(substr(c, p + 1), sp, SF)
+	nsub = 0
+	changed9 = 0
+	for (k = 1; k <= n; k++) {
+		s = sp[k]
+		if (s == "") {
+			err("subcode", "Field " t ": empty or trailing subfield delimiter removed")
+			continue
+		}
+		code = substr(s, 1, 1)
+		d = substr(s, 2)
+		if (code ~ /^[A-Z]$/) {
+			err("subcode", "Field " t ": uppercase subfield code $" code " changed to $" tolower(code))
+			code = tolower(code)
+		} else if (code !~ /^[a-z0-9]$/) {
+			if (nsub > 0) {
+				sd[nsub] = sd[nsub] " " s
+				err("subcode", "Field " t ": invalid subfield code; delimiter replaced with a space")
+			} else {
+				err("subcode", "Field " t ": invalid subfield code in first subfield; subfield removed: " show(s))
+			}
+			continue
+		}
+		if (code == "9") { code = "0"; changed9 = 1 }
+		if (code ~ /^[0az]$/ && d ~ /^ *$/) {
+			err("nullid", "Field " t ": empty $" code " removed")
+			continue
+		}
+		nsub++
+		sc[nsub] = code
+		sd[nsub] = d
+	}
+	if (changed9) err("sub9", "Field " t ": subfield $9 changed to $0")
+
+	hasA = 0
+	for (k = 1; k <= nsub; k++) if (sc[k] == "a") hasA = 1
+
+	if (t == "245" && !hasA && nsub > 0) {
+		first = 1
+		for (k = 1; k <= nsub; k++) if (sc[k] ~ /^[a-z]$/) { first = k; break }
+		err("f245a", "Field 245: no $a; $" sc[first] " recoded as $a")
+		sc[first] = "a"
+		hasA = 1
+	}
+
+	if (nsub == 0) {
+		err("construct", "Field " t " has no subfield data (improperly constructed); field removed: " show(fdata[i]))
+		fdel[i] = 1
+		return
+	}
+
+	if (!hasA && index(MANDATORY, " " t " ")) {
+		# a field on the $z list (e.g. 020 with only a cancelled/invalid number) is valid with $z alone
+		if (index(ZALLOWED, " " t " ")) {
+			for (k = 1; k <= nsub; k++) if (sc[k] == "z") hasA = 1
+		}
+	}
+	if (!hasA && index(MANDATORY, " " t " ")) {
+		err("suba", "Field " t " has no valid $a" (index(ZALLOWED, " " t " ") ? " or $z" : "") "; field removed: " show(fdata[i]))
+		fdel[i] = 1
+		return
+	}
+
+	c = lead
+	for (k = 1; k <= nsub; k++) c = c SF sc[k] sd[k]
+	fdata[i] = c
 }
-function out(s) {
-	if (NOMSG == "yes") { print s >> LOGFILE }
-	else                { print s }
+
+function add008(   i, pos) {
+	pos = nf + 1
+	for (i = 1; i <= nf; i++) if (!fdel[i] && ftag[i] > "008") { pos = i; break }
+	for (i = nf; i >= pos; i--) { ftag[i + 1] = ftag[i]; fdata[i + 1] = fdata[i]; fdel[i + 1] = fdel[i] }
+	ftag[pos] = "008"; fdata[pos] = default008[rectype]; fdel[pos] = 0
+	nf++
+	err("m008", "008 missing; default " rectype " 008 added")
 }
+
+# drop fields too long for the directory; truncate records over 99,999 bytes
+function enforce_size(   i, len, size, total, cut, ndrop, lasttag, dc, dorder, nd, list) {
+	size = 26
+	for (i = 1; i <= nf; i++) {
+		if (fdel[i]) continue
+		len = length(fdata[i]) + 1
+		if (len > MAXFIELD) {
+			err("long", "Field " ftag[i] " is " len " bytes (limit 9,999); field removed: " show(fdata[i]))
+			fdel[i] = 1
+			continue
+		}
+		size += 12 + len
+	}
+	if (size <= MAXREC) return
+
+	total = size
+	size = 26; cut = 0; ndrop = 0; nd = 0; lasttag = ""
+	for (i = 1; i <= nf; i++) {
+		if (fdel[i]) continue
+		len = length(fdata[i]) + 1
+		if (!cut && size + 12 + len <= MAXREC) { size += 12 + len; lasttag = ftag[i]; continue }
+		cut = 1
+		fdel[i] = 1
+		ndrop++
+		if (!(ftag[i] in dc)) dorder[++nd] = ftag[i]
+		dc[ftag[i]]++
+	}
+	list = ""
+	for (i = 1; i <= nd; i++) list = list (i > 1 ? ", " : "") dorder[i] (dc[dorder[i]] > 1 ? " x" dc[dorder[i]] : "")
+	err("oversize", "Record is " total " bytes (limit 99,999); truncated after field " lasttag " to " size " bytes; " ndrop " field(s) discarded: " list)
+	oversized++
+}
+
+# new directory, base address and record length
+function rebuild(   i, dir, data, pos, len, base) {
+	dir = ""; data = ""; pos = 0
+	for (i = 1; i <= nf; i++) {
+		if (fdel[i]) continue
+		len = length(fdata[i]) + 1
+		dir = dir ftag[i] sprintf("%04d%05d", len, pos)
+		data = data fdata[i] FT
+		pos += len
+	}
+	base = 24 + length(dir) + 1
+	leader = sprintf("%05d", base + pos + 1) substr(leader, 6, 7) sprintf("%05d", base) substr(leader, 18, 7)
+	return leader dir FT data
+}
+
+#### main
 
 {
-goodrec=good_directory=good_length=good_tag=1
-found004=found008=found245=override245=oversized=badescape=badsubfields=badindicators=badmandatoryfield=0
+	recno++
+	rec = $0
 
-check_leader()
-check_fields()
+	# line breaks etc. between records
+	stray = 0
+	while (rec != "" && (index("\r\n\t ", substr(rec, 1, 1)) || substr(rec, 1, 1) == NUL)) { rec = substr(rec, 2); stray++ }
+	if (rec == "") { recno--; next }
 
-skip=0
+	split("", catseen); split("", tagseen)
+	split("", ftag); split("", fdata); split("", fdel)
 
-OUTFILE = FILEROOT"_"rectype"_fixed.mrc"
+	leader = substr(rec, 1, 24)
+	reclen = length(rec) + 1
+	rl = substr(leader, 1, 5)
+	good_length = (reclen > MAXREC) || (rl ~ /^[0-9][0-9][0-9][0-9][0-9]$/ && rl + 0 == reclen)
 
-if ( goodrec == 1 && good_directory == 1 && good_length == 1 && found008 == 0){ goodrecs++;skip = 1;missing_008++; print $0 > "tmp_"rectype"_008.mrc" }
+	parse_record()
+	ident = good_dir ? get_id() : noid()
 
-foundbad = 0
-if ( good_length == 0){ print $0 > "bad_length_"rectype"_"FILEROOT;badlength++;badlengthtext = " (length: "badlength")";foundbad = 1 }
+	if (stray) err("stray", stray " stray byte(s) (line breaks/spaces/nulls) before the leader removed")
 
-if ( good_directory == 0 && foundbad == 0){ print $0 > "bad_directory_"rectype"_"FILEROOT;baddirectory++;baddirectorytext = " (directory: "baddirectory")";foundbad = 1 }
+	# a wrong record length is repaired whenever the directory and field terminators
+	# let the record be rebuilt; only when they don't is the record rejected
+	if (!good_length && !good_dir) { reject("rej_length", "bad_length", "Record rejected: leader length '" rl "' does not match actual length " reclen " and the record cannot be rebuilt from its directory/field terminators"); next }
+	if (!good_dir)    { reject("rej_dir", "bad_directory", "Record rejected: directory is malformed or does not match the field data"); next }
+	if (index(rec, SF "a" ESC)) { reject("rej_escape", "bad_escape", "Record rejected: escape sequence (MARC-8) found; roundtrip through MarcEdit with UTF-8 conversion"); next }
 
-if (rectype == "bib") {
-	if ( found245 == 0 && foundbad == 0){ print $0 > "bad_missing245_"rectype"_"FILEROOT;bad245++;bad245text = " (245: "bad245")";foundbad = 1 }
+	if (!good_length) err("length", "Leader record length '" rl "' incorrect (actual " reclen "); recalculated")
+	if (dirfix && reclen <= MAXREC) err("dirfix", "Directory lengths/offsets did not match the field data; directory rebuilt")
+
+	fix_leader()
+
+	# tag mapping, then nonnumeric tags to 000
+	for (i = 1; i <= nf; i++) {
+		t = ftag[i]
+		if (t in tagmap) { mapped[t]++; t = tagmap[t] }
+		if (t ~ /[^0-9]/) {
+			if (!(t in tagseen)) { tagseen[t] = 1; tag_count[t]++ }
+			err("tag", "Nonnumeric tag " t " converted to 000")
+			t = "000"
+		}
+		ftag[i] = t
+	}
+
+	has245 = has004 = 0
+	for (i = 1; i <= nf; i++) {
+		if (ftag[i] == "245") has245 = 1
+		if (ftag[i] == "004") has004 = 1
+	}
+	if (has245) rectype = "bib"
+	else if (has004 && rectype != "holdings") {
+		err("leader", "Leader/06 '" substr(leader, 7, 1) "' changed to 'u' (record has 004)")
+		setld(7, "u")
+		rectype = "holdings"
+	}
+
+	for (i = 1; i <= nf; i++) {
+		c = fdata[i]
+		if (ftag[i] !~ /^00/) c = fix_ind_values(ftag[i], c)
+		nctl = gsub(CTRL, " ", c)
+		while (p = index(c, NUL)) { c = substr(c, 1, p - 1) substr(c, p + 1); nctl++ }
+		if (nctl) err("ctrl", "Field " ftag[i] ": " nctl " control character(s) (null/tab/newline/CR/backspace) removed or replaced with spaces")
+		fdata[i] = c
+		if (c == "") {
+			err("construct", "Field " ftag[i] " is empty; field removed")
+			fdel[i] = 1
+			continue
+		}
+		if (ftag[i] !~ /^00/) fix_datafield(i)
+	}
+
+	found008 = 0
+	for (i = 1; i <= nf; i++) if (!fdel[i] && ftag[i] == "008") found008 = 1
+	if (!found008) add008()
+
+	enforce_size()
+
+	if (rectype == "bib") {
+		found245 = 0
+		for (i = 1; i <= nf; i++) if (!fdel[i] && ftag[i] == "245") found245 = 1
+		if (!found245) { reject("rej_245", "bad_missing245", "Record rejected: bibliographic record has no 245"); next }
+	}
+
+	typecount[rectype]++
+	outcount[rectype]++
+	outrecs++
+	print rebuild() > (FILEROOT "_" rectype "_fixed.mrc")
+
+	if (recno % 10000 == 0 && NOMSG == "no") {
+		printf "Records: %d  Output: %d  Rejected: %d\r", recno, outrecs, rejected
+		progress = 1
+	}
 }
 
-if ( good_tag == 0 && goodrec == 1) { badtagtext = "(Nonnumeric tags: "bad_tag")" }
+END {
+	if (progress) printf "\n"
+	split("bib holdings authority", types, " ")
 
-if ( goodrec == 1 && badsubfields == 1){ badsubfieldtotal++;badsubfieldstext = " (Bad subfields: "badsubfieldtotal")";foundbad = 1; print $0 > "tmp_"rectype"_badsubfields.mrc" }
+	out(sprintf("Records read: %d  Output: %d  Rejected: %d", recno, outrecs, rejected))
+	out(sprintf("Bib records: %d  Holdings records: %d  Authority records: %d", typecount["bib"], typecount["holdings"], typecount["authority"]))
+	for (k = 1; k <= 3; k++)
+		if (outcount[types[k]] > 0) out(outcount[types[k]] " records output to " FILEROOT "_" types[k] "_fixed.mrc")
+	if (deletedrecs > 0) out(deletedrecs " records have deleted status (leader/05 = d)")
 
-if ( goodrec == 1 && badmandatoryfield == 1 && badsubfields == 0){ badmandatorytotal++;badmandatorytext = " (Bad mandatory field: "badmandatorytotal")";foundbad = 1; print $0 > "tmp_"rectype"_badsubfields.mrc"}
+	if (catrec["rej_escape"] > 0) out("ESCAPE SEQUENCES DETECTED. Roundtripping through MarcEdit with UTF-8 conversion recommended")
 
+	if (rejected > 0) {
+		out(rejected " records were rejected and written to:")
+		for (f in badfile) out("  " f " (" badfile[f] ")")
+	}
 
-if ( goodrec == 1 && badindicators == 1){ badindicatortotal++;badindicatorstext = " (Bad indicators: "badindicatortotal")";foundbad = 1; print $0 > "tmp_"rectype"_badindicators.mrc" }
+	hdr = 0
+	for (k = 1; k <= ncat; k++) {
+		c = catorder[k]
+		if (catrec[c] > 0) {
+			if (!hdr) { out("Records affected, by type of problem:"); hdr = 1 }
+			out(sprintf("  %-42s %d", label[c], catrec[c]))
+		}
+	}
 
-if ( badescape == 1){ badescapetotal++;badescapetext = " (Bad escape: "badescapetotal")";foundbad = 1; print $0 > "bad_"rectype"_badescape.mrc" }
+	hdr = 0
+	for (t in tag_count) {
+		if (!hdr) { out("Nonnumeric tags converted to 000 (number of records containing them):"); hdr = 1 }
+		out("  " t " : " tag_count[t])
+	}
 
-if ( goodrec == 1 && good_directory == 1 && good_length == 1 && foundbad == 0 && found008 == 1 ){ goodrecs++;print $0 > OUTFILE }
+	for (k = 1; k <= nmap; k++) out("Tag " maporder[k] " mapped to " tagmap[maporder[k]] ": " mapped[maporder[k]] " fields")
 
-if (foundbad == 1) { badrecs++ }
-if (deletedrecs > 0) { deletedrecstext = " (deleted recs: "deletedrecs")" }
-if ( badrecs > 0 || bad_tag > 0){badtext=badtagtext""baddirectorytext""bad001text""bad008text""bad010text""bad245text""badlengthtext""badindicatorstext""badsubfieldstext""deletedrecstext""badmandatorytext""badescapetext }
+	if (oversized > 0) out(oversized " oversized records were truncated")
+	out("Details by identifier (" IDENT "): " ERRFILE)
 
-if (rectype == "bib") { bibcount++ }
-if (rectype == "holdings") { holdingscount++ }
-if (rectype == "authority") { authoritycount++ }
-
-if (NR % 10000 == 0 && NOMSG == "no"){ printf "Bib: %d Holdings: %d Authority: %d Bad: %d Issues: %s\r", bibcount, holdingscount, authoritycount, badrecs, badtext }
-
+	if (NOMSG == "yes") close(LOGFILE)
 }
-END { 
-	ORS=OFS="\\n"
-	close(OUTFILE)
-
-  bibmsg=holdingsmsg=authoritymsg=""
-  if (bibcount > 0)       { bibmsg       = bibcount" records output to "FILEROOT"_bib_fixed.mrc\\n" }
-  if (holdingscount > 0)  { holdingsmsg  = holdingscount" records output to "FILEROOT"_holdings_fixed.mrc\\n" }
-  if (authoritycount > 0) { authoritymsg = authoritycount" records output to "FILEROOT"_authority_fixed.mrc\\n" }
-
-  out(sprintf("Good records: %d Bad records: %d Issues: %s                             \\n", goodrecs, badrecs, badtext))
-
-  if (badescapetotal > 0) {
-    out("ESCAPE SEQUENCES DETECTED. Roundtripping through Marcedit with utf8 conversion recommended\\n\\n")
-  }
-
-  out(sprintf("Bib records: %d Holdings records: %d Authority records : %s                     \\n\\n", bibcount, holdingscount, authoritycount))
-
-  out(bibmsg""holdingsmsg""authoritymsg"")
-
-  count = 0
-  for (t in tag_count) { count++ }
-
-  if (count > 0) {
-    out("The following nonnumeric tags were detected followed by the number of records that contained them\\n")
-    for (t in tag_count) {
-      out(sprintf("%s : %d\\n", t, tag_count[t]))
-    }
-  }
-
-  if (badrecs > 0)        { out(badrecs" records were output to the files listed below and prefixed with bad_") }
-  if (totaloversized > 0) { out(totaloversized" oversized were truncated") }
-
-  if (NOMSG == "yes") { close(LOGFILE) }
-}
-
 ENDOFAWK
 
+printf '%s\n' "${awkscript}" > "${awkfile}"
 
 process_file() {
-	fileroot=$(echo "${marcfile}" | sed 's/\.....\?$//')
+	local marcfile="$1"
+	local base fileroot logfile errfile t
+
+	base=$(basename -- "${marcfile}")
+	fileroot=$(echo "${base}" | sed 's/\.....\?$//')
 	logfile="${logpath}/marcfix_${fileroot}.log"
+	errfile="${logpath}/marcfix_${fileroot}.error"
 
-	rm -f "bad_*${fileroot}.mrc"
-	rm -f "${fileroot}_fixed.mrc"
+	for t in bib holdings authority; do
+		rm -f "${fileroot}_${t}_fixed.mrc" "bad_length_${t}_${fileroot}" "bad_directory_${t}_${fileroot}" \
+			"bad_escape_${t}_${fileroot}" "bad_missing245_${t}_${fileroot}"
+	done
+	: > "${errfile}"
 
-	firstnum=$'\x09'
-	lastnum=$'\xFF'
-	regex="[^${firstnum}-${lastnum}]"
-	SFS=$'\x1f'
+	[[ ${nomsg} == "no" ]] && echo "Processing ${marcfile}"
 
-	echo -e "${awkscript}" > tmp_checkmarc
-	chmod 700 tmp_checkmarc
-
-	[[ ${nomsg} == "no" ]] && echo "Processing ${marcfile}"	&& echo "Detecting and removing nulls and converting carriage returns, newlines, and tabs to spaces"
-	$reader "${marcfile}" | tr -d '\000' | tr '\b\n\r\t' ' ' | perl -C0 -0x1d -pe 's/\x1f([A-Z])/\x1f\L$1/g; s/\x1f\x1e/ \x1e/; s/\x1f[^a-z0-9]/  /g' > "${marcfile}.tmp"
-
-	# null identifiers
-	bad_subfield_regex1=$'\x1f'[0az]$'\x1e'
-
-	awk -v RS=$'\x1d' -v ORS=$'\x1d' -v FS=$'\x1e' -v SFS=$'\x1f' -v ESC=$'\x1b' -v FILEROOT="${fileroot}" -v BAD_SUBFIELD_REGEX1=${bad_subfield_regex1} -v LOGFILE=${logfile} -v NOMSG=${nomsg} -b -f tmp_checkmarc "${marcfile}.tmp"
-	sleep 1
-
-	logmsg=$(ls bad_*"${fileroot}" 2> /dev/null) && log_msg
-	rm -f "${marcfile}.tmp"
+	$reader "${marcfile}" | LC_ALL=C "${AWK[@]}" \
+		-v FILEROOT="${fileroot}" \
+		-v LOGFILE="${logfile}" \
+		-v ERRFILE="${errfile}" \
+		-v NOMSG="${nomsg}" \
+		-v IDENT="${identifier}" \
+		-v MAPPING="${mapping}" \
+		-v MANDATORY="${mandatory_tags}" \
+		-v ZALLOWED="${z_allowed_tags}" \
+		-f "${awkfile}"
 }
 
-if [[ $processType == "file" ]];then 
-	for marcfile in "${filelist[@]}";do
+if [[ $processType == "file" ]]; then
+	for marcfile in "${filelist[@]}"; do
+		if [[ ! -f "${marcfile}" ]]; then
+			echo "Skipping ${marcfile}: not a file" >&2
+			continue
+		fi
 		process_file "${marcfile}"
-		
-		temproot="tmp_bib_008"
-		if [[ -f ${temproot}.mrc ]];then
-			marc2text -n ${temproot}.mrc 
-			sed -i 's/^\(=LDR.*$\)/\1\n=008  780615s19uu    xx a                    d/;/^=0......\x1f[0az] *$/d' ${temproot}.txt
-			text2marc -n ${temproot}.txt
-			cat ${temproot}.mrc  >> "${fileroot}_bib_fixed.mrc"
-			rm -f ${temproot}.*
-			logmsg="Bib records lacking 008 were fixed and appended to ${fileroot}_bib_fixed.mrc" && log_msg
-		fi
-		
-		temproot="tmp_bib_badindicators"
-		if [[ -f ${temproot}.mrc ]];then
-			marc2text -n ${temproot}.mrc 
-			awk '{if($0~/^=([1-9]|0[1-9])/){if(substr($0,7,1)=="\037")$0=substr($0,1,6)"  "substr($0,7);else if(substr($0,8,1)=="\037")$0=substr($0,1,7)" "substr($0,8);else if(substr($0,10,1)=="\037")$0=substr($0,1,8)substr($0,10)};print $0}' ${temproot}.txt > ${temproot}1.txt
-			mv ${temproot}1.txt ${temproot}.txt
-			text2marc -n ${temproot}.txt
-			cat ${temproot}.mrc  >> "${fileroot}_bib_fixed.mrc"
-			rm -f ${temproot}.*
-			[[ ${nomsg} == "no" ]] && echo "Bib records with bad indicators were fixed and appended to ${fileroot}_bib_fixed.mrc"
-		fi
-		
-		temproot="tmp_holdings_badindicators"
-		if [[ -f ${temproot}.mrc ]];then
-			marc2text -n ${temproot}.mrc 
-			awk '{if($0~/^=([1-9]|0[1-9])/){if(substr($0,7,1)=="\037")$0=substr($0,1,6)"  "substr($0,7);else if(substr($0,8,1)=="\037")$0=substr($0,1,7)" "substr($0,8);else if(substr($0,10,1)=="\037")$0=substr($0,1,8)substr($0,10)};print $0}' ${temproot}.txt > ${temproot}1.txt
-			mv ${temproot}1.txt ${temproot}.txt
-			text2marc -n ${temproot}.txt
-			cat ${temproot}.mrc  >> "${fileroot}_holdings_fixed.mrc"
-			rm -f ${temproot}.*
-			[[ ${nomsg} == "no" ]] && echo "Holdings records with bad indicators were fixed and appended to ${fileroot}_holdings_fixed.mrc"
-		fi
-
-		temproot="tmp_bib_badsubfields"
-		if [[ -f ${temproot}.mrc ]];then
-			marc2text -n ${temproot}.mrc 
-			sed -iE 's/\x1F[^a-z0-9][^\x1F]*//g;/^=[0167]......\x1f[0az] *$/d' ${temproot}.txt
-			text2marc -n ${temproot}.txt
-			cat ${temproot}.mrc  >> "${fileroot}_bib_fixed.mrc"
-			rm -f ${temproot}.*
-			[[ ${nomsg} == "no" ]] && echo "Bib records with null identifiers were fixed and appended to ${fileroot}_bib_fixed.mrc"
-		fi
-
-		temproot="tmp_authority_008"
-		if [[ -f ${temproot}.mrc ]];then
-			marc2text -n ${temproot}.mrc 
-			sed -i 's/^\(=LDR.*$\)/\1\n=008  780615|| |||||aa||          |n aaa      /' ${temproot}.txt
-			text2marc -n ${temproot}.txt
-			cat ${temproot}.mrc  >> "${fileroot}_authority_fixed.mrc"
-			rm -f ${temproot}.*
-			[[ ${nomsg} == "no" ]] && echo "Authority records lacking 008 were fixed and appended to ${fileroot}_authority_fixed.mrc"
-		fi
-		
-		temproot="tmp_holdings_008"
-		if [[ -f ${temproot}.mrc ]];then
-			marc2text -n ${temproot}.mrc 
-			sed -i 's/^\(=LDR.*$\)/\1\n=008  7806150p    8   4001uu   0000000/' ${temproot}.txt
-			text2marc -n ${temproot}.txt
-			cat ${temproot}.mrc  >> "${fileroot}_holdings_fixed.mrc"
-			rm -f ${temproot}.*
-			[[ ${nomsg} == "no" ]] && echo "Holdings records lacking 008 were fixed and appended to ${fileroot}_holdings_fixed.mrc"
-		fi
-
-		if [[ -f tmp_oversized.mrc ]];then
-			marc2text -n tmp_oversized.mrc
-			text2marc -n tmp_oversized.txt
-			cat tmp_oversized.mrc  >> "${fileroot}_bib_fixed.mrc"
-			rm -f tmp_oversized.*
-			[[ ${nomsg} == "no" ]] && echo "Oversized records were appended to ${fileroot}_bib_fixed.mrc"
-		fi
 	done
-	rm -f tmp_checkmarc
 fi
 
 if [[ $processType == "directory" ]]; then
-	cd "${infile}"
-	ls |sed 's/^/echo;marcfix /' > tmp_process
-	chmod 700 ./tmp_process
-	./tmp_process
-	rm -f tmp_process
-	rm -f tmp_checkmarc
-	cd ..
+	cd "${infile}" || exit 1
+	for marcfile in *; do
+		[[ -f "${marcfile}" ]] || continue
+		case "${marcfile}" in
+			*_fixed.mrc | bad_* | marcfix_*.log | marcfix_*.error | tmp_*) continue ;;
+		esac
+		[[ ${nomsg} == "no" ]] && echo
+		process_file "${marcfile}"
+	done
 fi
-
